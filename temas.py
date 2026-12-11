@@ -69,6 +69,64 @@ POR_DEFECTO = TEMAS[0]
 _HEX = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
+# --- Decoración navideña ---
+# Va aparte de los colores: se puede poner sobre cualquier tema, y las
+# decoraciones se suman (ninguna, una o todas). Solo existen del 8 de
+# diciembre (se arma el arbolito) al 7 de enero (pasados los Reyes, se
+# guarda). Cada temporada arranca con las guirnaldas puestas, aunque el año
+# anterior se hayan sacado. El juego de luces elegido se recuerda siempre.
+
+ADORNOS = [
+    ("guirnaldas", "Guirnaldas con luces"),
+    ("arbolito", "Arbolito"),
+    ("nieve", "Nieve"),
+]
+ADORNOS_POR_DEFECTO = ["guirnaldas"]
+# Cómo prenden y apagan las luces de las guirnaldas. "auto" pasa por las
+# otras, un rato cada una.
+JUEGOS_LUCES = [
+    ("auto", "Automático"),
+    ("alternado", "Alternado"),
+    ("corrida", "Corrida"),
+    ("titilar", "Titilar"),
+    ("respirar", "Respirar"),
+]
+
+
+def en_navidad(fecha):
+    """Si `fecha` (un datetime.date) cae entre el 8 de diciembre y el 7 de enero."""
+    return (fecha.month == 12 and fecha.day >= 8) or (fecha.month == 1 and fecha.day <= 7)
+
+
+def temporada(fecha):
+    """El año del diciembre en que empezó la temporada de `fecha`."""
+    return fecha.year if fecha.month == 12 else fecha.year - 1
+
+
+def adornos_elegidos(guardado, fecha):
+    """
+    Las decoraciones que van en `fecha`, en el orden de ADORNOS: ninguna
+    fuera de la temporada; si no, las elegidas esta temporada (`guardado`,
+    lo que hay en la configuración como {"temporada": año, "adornos": [...]})
+    o las de siempre.
+    """
+    if not en_navidad(fecha):
+        return []
+    if (isinstance(guardado, dict) and guardado.get("temporada") == temporada(fecha)
+            and isinstance(guardado.get("adornos"), list)):
+        elegidos = guardado["adornos"]
+    else:
+        elegidos = ADORNOS_POR_DEFECTO
+    return [k for k, _ in ADORNOS if k in elegidos]
+
+
+def luces_elegidas(guardado):
+    """El juego de luces guardado, o "auto"."""
+    claves = [k for k, _ in JUEGOS_LUCES]
+    luces = guardado.get("luces") if isinstance(guardado, dict) else None
+    return luces if luces in claves else claves[0]
+
+
 # --- Cuentas de color ---
 
 def _rgb(c):

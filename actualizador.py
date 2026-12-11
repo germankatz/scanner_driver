@@ -32,12 +32,20 @@ import time
 
 # La versión del programa. El tag del release tiene que ser "v" + esto: CI lo
 # verifica, y también que el ejecutable la lleve en su recurso de versión.
-VERSION = "1.8.1"
+VERSION = "1.9.0"
 
 # Qué cambió en cada versión, la más nueva primero. Se muestra en "Acerca de",
 # en palabras de quien usa el programa. CI no deja publicar una versión que no
 # tenga su entrada acá.
 NOVEDADES = [
+    ("1.9.0", [
+        "Decoración navideña, del 8 de diciembre al 7 de enero: guirnaldas con luces, "
+        "un arbolito y nieve. Se ponen y se sacan en la paleta de pintor, y se pueden "
+        "poner juntas.",
+        "Elegí cómo prenden las luces de las guirnaldas en «Luces», en la misma paleta.",
+        "La nieve se va juntando arriba de los botones. Hacé clic en la nieve para "
+        "sacudirla.",
+    ]),
     ("1.8.1", [
         "Arreglado: tocar la paleta de pintor no abría los temas, y en «Agregar tema» "
         "tocar un color no mostraba los colores para elegir.",

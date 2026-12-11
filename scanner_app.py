@@ -132,13 +132,13 @@ from PyQt6.QtWidgets import (
     QMessageBox, QColorDialog
 )
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, pyqtSlot, QEvent, QSize, QRectF, QLineF,
+    Qt, QThread, pyqtSignal, pyqtSlot, QEvent, QSize, QSizeF, QRectF, QLineF,
     QByteArray, QVariantAnimation, QTimer, QPointF, QPoint, QRect, QEasingCurve,
     QTranslator, QLibraryInfo
 )
 from PyQt6.QtGui import (
     QFont, QColor, QPixmap, QImage, QKeySequence, QShortcut, QPainter, QBrush, QIcon,
-    QPen, QPolygonF, QPainterPath, QRadialGradient, QFontMetricsF
+    QPen, QPolygonF, QPainterPath, QRadialGradient, QLinearGradient, QFontMetricsF
 )
 from PyQt6.QtSvg import QSvgRenderer
 
@@ -2918,6 +2918,715 @@ class ElidedLabel(QLabel):
         super().mouseReleaseEvent(event)
 
 
+def _sombra_difusa(ancho, alto, pad, dpr, alfa):
+    """
+    Un lienzo transparente de (ancho + 2·pad) x (alto + 2·pad) píxeles con la
+    sombra difusa de un rectángulo de ancho x alto puesto en (pad, pad): un
+    poco corrida hacia abajo y negra con opacidad `alfa`. Es la que antes
+    hacía el efecto de Qt (radio 48, 12 px hacia abajo).
+    """
+    import numpy as np
+    import cv2
+    w, h = ancho + 2 * pad, alto + 2 * pad
+    mascara = np.zeros((h, w), np.float32)
+    abajo = int(round(12 * dpr))
+    mascara[pad + abajo:pad + abajo + alto, pad:pad + ancho] = 1.0
+    mascara = cv2.GaussianBlur(mascara, (0, 0), sigmaX=16 * dpr)
+    bgra = np.zeros((h, w, 4), np.uint8)
+    bgra[..., 3] = np.clip(mascara * alfa, 0, 255).astype(np.uint8)
+    return QImage(bgra.tobytes(), w, h, 4 * w, QImage.Format.Format_ARGB32_Premultiplied).copy()
+
+
+class Decoracion(QWidget):
+    """
+    La decoración navideña (ver temas.ADORNOS), en una capa transparente
+    sobre la ventana, como los festejos. Las decoraciones se suman:
+      - guirnaldas: ramas de pino colgadas del borde de arriba, sujetas en
+        cuatro puntos, con lamparitas de colores que prenden y apagan según
+        el juego de luces elegido (temas.JUEGOS_LUCES);
+      - arbolito: uno solo, abajo a la izquierda del visor y por detrás de
+        la imagen, con luces y una estrella que late;
+      - nieve: copos que caen por detrás de la imagen y se juntan despacio
+        arriba de los botones. Un clic en la nieve juntada sacude todos los
+        botones y la tira abajo.
+    Lo que va "por detrás" de la imagen se recorta con el rectángulo de la
+    imagen: la capa está arriba de todo, pero así no la tapa.
+
+    Repinta solo lo que cambia. Los clics no los toma, salvo los que caen
+    sobre la nieve juntada (los ve con un filtro de eventos de la aplicación).
+
+    `zonas` es una función que da, en coordenadas de la ventana: "preview"
+    (el visor), "imagen" (la imagen dentro del visor, o None) y "techos"
+    (los botones donde se junta la nieve).
+    """
+
+    LUCES = ["#FF4D4D", "#FFC83D", "#4CD964", "#4DA6FF", "#FF7AD9", "#FFE9A8"]
+    VERDES = ["#1F5E37", "#2E7D4F", "#3A9A5F", "#164A2B", "#4CAF6E"]
+    ESFERAS = ["#E53935", "#FFC83D", "#42A5F5", "#E0E0E0", "#AB47BC"]
+    MARGEN_ARRIBA = 58      # margen de arriba de la ventana con guirnaldas
+    COMBA = 30              # cuánto cuelga cada tramo de guirnalda
+    JUEGOS = ["alternado", "corrida", "titilar", "respirar"]   # los que recorre "auto"
+    # Cuánta nieve deja cada copo que cae en un botón: con esto el botón de
+    # escanear tarda alrededor de una hora y media en llenarse.
+    ACUMULA = 0.08
+    SACUDIDA = 0.45         # segundos que dura la sacudida
+
+    def __init__(self, parent, zonas):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setStyleSheet("background: transparent;")
+        self._zonas = zonas
+        self._activos = set()
+        self._luces = "auto"
+        self._rnd = random.Random()
+        self._inicio = time.perf_counter()
+        self._ultimo = self._inicio
+        self._copos = []
+        self._trozos = []           # nieve que se cae después de una sacudida
+        self._montones = {}         # botón -> {"cols": alturas cada 3 px, "max", "r"}
+        self._brillo = []           # brillo actual de cada lamparita (0 a 1)
+        self._sacudida = None       # cuándo empezó, y dónde estaba cada botón
+        self._filtrando = False
+        self._cache = {}            # dibujos fijos, por tamaño
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._cuadro)
+        self.setGeometry(parent.rect())
+        parent.installEventFilter(self)
+        self.hide()
+
+    @property
+    def activos(self):
+        return [k for k, _ in temas.ADORNOS if k in self._activos]
+
+    @property
+    def luces(self):
+        return self._luces
+
+    def poner(self, activos, luces):
+        activos = set(activos)
+        self._luces = luces
+        if activos == self._activos:
+            self.update()
+            return
+        if "nieve" not in activos:
+            self._terminar_sacudida()
+            self._copos, self._trozos, self._montones = [], [], {}
+        elif "nieve" not in self._activos:
+            self._sembrar()
+        self._activos = activos
+        # Los clics en la nieve juntada solo se miran mientras hay nieve.
+        app = QApplication.instance()
+        if "nieve" in activos and not self._filtrando:
+            app.installEventFilter(self)
+            self._filtrando = True
+        elif "nieve" not in activos and self._filtrando:
+            app.removeEventFilter(self)
+            self._filtrando = False
+        self._timer.stop()
+        if not activos:
+            self.hide()
+            return
+        self.setGeometry(self.parent().rect())
+        self.show()
+        self.update()
+        # Con las animaciones de Windows apagadas, queda quieta.
+        if QApplication.isEffectEnabled(Qt.UIEffect.UI_AnimateCombo):
+            self._ultimo = time.perf_counter()
+            self._timer.start(40 if "nieve" in activos else 70)
+
+    def eventFilter(self, obj, event):
+        tipo = event.type()
+        if obj is self.parent() and tipo == QEvent.Type.Resize:
+            self.setGeometry(obj.rect())
+            if "nieve" in self._activos:
+                self._sembrar(conservar=True)
+        elif (tipo == QEvent.Type.MouseButtonPress and isinstance(obj, QWidget)
+              and obj.window() is self.window() and event.button() == Qt.MouseButton.LeftButton):
+            punto = self.parent().mapFromGlobal(event.globalPosition().toPoint())
+            if self._en_la_nieve(QPointF(punto)):
+                self.sacudir()
+                return True     # el clic fue a la nieve, no al botón
+        return False
+
+    def _t(self):
+        return time.perf_counter() - self._inicio
+
+    def _animado(self):
+        return self._timer.isActive()
+
+    # --- Cada cuadro ---
+
+    def _cuadro(self):
+        ventana = self.window()
+        if not ventana.isVisible() or ventana.isMinimized():
+            return
+        ahora = time.perf_counter()
+        dt = min(ahora - self._ultimo, 0.1)
+        self._ultimo = ahora
+        t = ahora - self._inicio
+        if "guirnaldas" in self._activos:
+            self._encender(t, dt)
+            self.update(0, 0, self.width(), self.MARGEN_ARRIBA)
+        if "arbolito" in self._activos:
+            r = self._lugar_arbol()
+            if r is not None:
+                self.update(r.toAlignedRect().adjusted(-2, -2, 2, 2))
+        if "nieve" in self._activos:
+            self._sacudir_botones(t)
+            self._mover_copos(t, dt)
+        self._mover_trozos(dt)
+        if not self._activos and not self._trozos:
+            self._timer.stop()
+            self.hide()
+
+    # --- Guirnaldas ---
+
+    def _anclas(self):
+        return [8, self.width() / 3, 2 * self.width() / 3, self.width() - 8]
+
+    def _punto(self, x1, x2, u):
+        """El punto a `u` (0 a 1) del tramo de x1 a x2: cuelga en parábola."""
+        return x1 + (x2 - x1) * u, 6 + self.COMBA * 4 * u * (1 - u)
+
+    def _focos(self):
+        """Dónde va cada lamparita: (x, y, color), cada unos 30 px de guirnalda."""
+        clave = ("focos", self.width())
+        if clave not in self._cache:
+            focos = []
+            anclas = self._anclas()
+            for x1, x2 in zip(anclas, anclas[1:]):
+                n = max(1, int((x2 - x1) // 30))
+                for j in range(n):
+                    x, y = self._punto(x1, x2, (j + 0.5) / n)
+                    focos.append((x, y + 2, self.LUCES[len(focos) % len(self.LUCES)]))
+            self._cache[clave] = focos
+        return self._cache[clave]
+
+    def _encendida(self, i, t):
+        """Cuánto tiene que estar prendida la lamparita `i` (0 a 1) según el juego de luces."""
+        juego = self._luces
+        if juego == "auto":
+            juego = self.JUEGOS[int(t / 6) % len(self.JUEGOS)]
+        if juego == "alternado":
+            return 1.0 if i % 2 == int(t / 0.6) % 2 else 0.0
+        if juego == "corrida":
+            return 1.0 if (i - int(t * 8)) % 5 < 2 else 0.0
+        if juego == "titilar":
+            return 1.0 if math.sin(t * 2.3 + i * 7.31) + math.sin(t * 3.7 + i * 3.1) > 0.3 else 0.0
+        return 0.5 + 0.5 * math.sin(t * 2.4 + (i % 3) * 2.09)     # respirar
+
+    def _encender(self, t, dt):
+        focos = self._focos()
+        if len(self._brillo) != len(focos):
+            self._brillo = [0.0] * len(focos)
+        k = min(1.0, dt * 16)   # prenden y apagan rápido, pero no de golpe
+        for i in range(len(focos)):
+            self._brillo[i] += (self._encendida(i, t) - self._brillo[i]) * k
+
+    def _ramas(self):
+        """Las ramas de pino y los moños, dibujados una sola vez por ancho."""
+        dpr = self.devicePixelRatioF()
+        clave = ("ramas", self.width(), dpr)
+        if clave in self._cache:
+            return self._cache[clave]
+        alto = 90
+        pm = QPixmap(int(self.width() * dpr), int(alto * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rnd = random.Random(7)
+        anclas = self._anclas()
+        for x1, x2 in zip(anclas, anclas[1:]):
+            largo = x2 - x1
+            d = 0.0
+            while d <= largo:
+                x, y = self._punto(x1, x2, d / largo)
+                for _ in range(3):
+                    a = rnd.uniform(0, 2 * math.pi)
+                    l = rnd.uniform(6, 11)
+                    p.setPen(QPen(QColor(rnd.choice(self.VERDES)), rnd.uniform(1.2, 2.0),
+                                  Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                    p.drawLine(QPointF(x, y), QPointF(x + math.cos(a) * l, y + math.sin(a) * l * 0.75))
+                d += 1.5
+        # Un moño rojo en cada punto de donde cuelga.
+        for x in anclas:
+            p.setPen(QPen(QColor("#8E1B1B"), 1))
+            p.setBrush(QColor("#D32F2F"))
+            for s in (-1, 1):
+                p.drawPolygon(QPolygonF([QPointF(x, 8), QPointF(x + s * 13, 1), QPointF(x + s * 13, 16)]))
+                p.drawPolygon(QPolygonF([QPointF(x, 9), QPointF(x + s * 4, 27), QPointF(x + s * 8, 24)]))
+            p.drawEllipse(QPointF(x, 8), 4, 4)
+        p.end()
+        self._cache[clave] = pm
+        return pm
+
+    def _halo(self, color):
+        """El resplandor de una luz, de 30 px: se dibuja una vez por color (un degradé por luz es caro)."""
+        dpr = self.devicePixelRatioF()
+        clave = ("halo", color, dpr)
+        if clave not in self._cache:
+            pm = QPixmap(int(30 * dpr), int(30 * dpr))
+            pm.setDevicePixelRatio(dpr)
+            pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            halo = QRadialGradient(QPointF(15, 15), 15)
+            c = QColor(color)
+            c.setAlpha(155)
+            halo.setColorAt(0, c)
+            c.setAlpha(0)
+            halo.setColorAt(1, c)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(halo))
+            p.drawEllipse(QPointF(15, 15), 15, 15)
+            p.end()
+            self._cache[clave] = pm
+        return self._cache[clave]
+
+    def _pintar_guirnaldas(self, p):
+        t = self._t()
+        p.drawPixmap(QPointF(0, 0), self._ramas())
+        focos = self._focos()
+        if not self._animado():
+            self._brillo = [1.0] * len(focos)   # quietas: todas prendidas
+        for i, (x, y, color) in enumerate(focos):
+            brillo = self._brillo[i] if i < len(self._brillo) else 1.0
+            giro = math.degrees(0.12 * math.sin(t * 1.4 + i * 0.9))
+            if brillo > 0.05:
+                # El resplandor es redondo: va sin girar, que es mucho más rápido.
+                a = math.radians(giro)
+                cx, cy = x - 9 * math.sin(a), y + 9 * math.cos(a)
+                p.setOpacity(brillo)
+                p.drawPixmap(QPointF(round(cx) - 15, round(cy) - 15), self._halo(color))
+                p.setOpacity(1.0)
+            p.save()
+            p.translate(x, y)
+            p.rotate(giro)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#2B3A2E"))
+            p.drawRect(QRectF(-2.6, 0, 5.2, 4.5))
+            p.setBrush(QColor(temas.mezcla(temas.mezcla(color, "#000000", 0.6), color, brillo)))
+            p.drawEllipse(QPointF(0, 10), 3.7, 5.6)
+            p.setBrush(QColor(255, 255, 255, int(255 * (0.15 + 0.6 * brillo))))
+            p.drawEllipse(QPointF(-1.2, 8.2), 1.1, 1.8)
+            p.restore()
+
+    # --- Arbolito ---
+
+    def _lugar_arbol(self):
+        """Abajo a la izquierda del visor (por detrás de la imagen, si la alcanza)."""
+        visor = self._zonas()["preview"]
+        alto = min(visor.height() - 8, 200)
+        if alto < 50:
+            return None
+        ancho = alto * 0.72
+        return QRectF(round(visor.left() + 6), round(visor.bottom() - alto - 4), round(ancho), round(alto))
+
+    @staticmethod
+    def _niveles(h):
+        """(arriba, abajo, medio ancho) de las tres copas, de la más baja a la más alta."""
+        return [(0.42 * h, 0.82 * h, 0.33 * h), (0.25 * h, 0.62 * h, 0.25 * h), (0.10 * h, 0.40 * h, 0.17 * h)]
+
+    def _arbol(self, w, h):
+        """Lo fijo del arbolito: copas, adornos, tronco y regalos. Una vez por tamaño."""
+        dpr = self.devicePixelRatioF()
+        clave = ("arbol", w, h, dpr)
+        if clave in self._cache:
+            return self._cache[clave]
+        pm = QPixmap(int(w * dpr), int(h * dpr))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        cx = w / 2
+        rnd = random.Random(5)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#6D4C33"))
+        p.drawRect(QRectF(cx - 0.05 * h, 0.78 * h, 0.10 * h, 0.15 * h))
+        for arriba, abajo, mw in self._niveles(h):
+            copa = QPainterPath(QPointF(cx, arriba))
+            copa.quadTo(QPointF(cx + mw * 0.35, arriba + (abajo - arriba) * 0.6), QPointF(cx + mw, abajo))
+            # El borde de abajo en tres ondas.
+            for k in range(3):
+                x0 = cx + mw - k * 2 * mw / 3
+                x1 = cx + mw - (k + 1) * 2 * mw / 3
+                copa.quadTo(QPointF((x0 + x1) / 2, abajo + 0.04 * h), QPointF(x1, abajo))
+            copa.quadTo(QPointF(cx - mw * 0.35, arriba + (abajo - arriba) * 0.6), QPointF(cx, arriba))
+            degrade = QLinearGradient(QPointF(cx - mw, 0), QPointF(cx + mw, 0))
+            degrade.setColorAt(0, QColor("#4CAF6E"))
+            degrade.setColorAt(1, QColor("#1B5E32"))
+            p.setBrush(QBrush(degrade))
+            p.drawPath(copa)
+            # Una guirnalda dorada que cruza la copa.
+            y1, y2 = arriba + (abajo - arriba) * 0.45, arriba + (abajo - arriba) * 0.8
+            guirnalda = QPainterPath(QPointF(cx - mw * 0.48, y1))
+            guirnalda.quadTo(QPointF(cx - mw * 0.05, y2 + 0.03 * h), QPointF(cx + mw * 0.72, y2 - 0.01 * h))
+            p.setPen(QPen(QColor("#F2C14E"), max(1.2, 0.012 * h), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(guirnalda)
+            p.setPen(Qt.PenStyle.NoPen)
+            # Esferas.
+            r = max(2.5, 0.026 * h)
+            for _ in range(3):
+                y = arriba + (abajo - arriba) * rnd.uniform(0.45, 0.95) - 0.02 * h
+                ancho = mw * (y - arriba) / (abajo - arriba) * 0.7
+                x = cx + rnd.uniform(-ancho, ancho)
+                p.setBrush(QColor(rnd.choice(self.ESFERAS)))
+                p.drawEllipse(QPointF(x, y), r, r)
+                p.setBrush(QColor(255, 255, 255, 170))
+                p.drawEllipse(QPointF(x - r * 0.35, y - r * 0.35), r * 0.3, r * 0.3)
+        # Regalos al pie.
+        for x0, ancho, alto, color, cinta in ((cx - 0.31 * h, 0.21 * h, 0.17 * h, "#D93A3A", "#FFD54F"),
+                                              (cx + 0.09 * h, 0.17 * h, 0.12 * h, "#3D7BD9", "#FFFFFF")):
+            caja = QRectF(x0, h - alto - 1, ancho, alto)
+            p.setBrush(QColor(color))
+            p.drawRect(caja)
+            p.setBrush(QColor(cinta))
+            g = max(2.0, 0.025 * h)
+            p.drawRect(QRectF(caja.center().x() - g / 2, caja.top(), g, alto))
+            p.drawRect(QRectF(caja.left(), caja.center().y() - g / 2, ancho, g))
+            p.setPen(QPen(QColor(cinta), g * 0.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            for s in (-1, 1):
+                p.drawEllipse(QPointF(caja.center().x() + s * g * 1.6, caja.top() - g * 0.9), g * 1.5, g * 0.9)
+            p.setPen(Qt.PenStyle.NoPen)
+        p.end()
+        # Dónde van las luces (cambian en cada cuadro, así que no se fijan).
+        rnd = random.Random(9)
+        luces = []
+        for arriba, abajo, mw in self._niveles(h):
+            for _ in range(5):
+                y = arriba + (abajo - arriba) * rnd.uniform(0.3, 0.95)
+                ancho = mw * (y - arriba) / (abajo - arriba) * 0.8
+                luces.append((cx + rnd.uniform(-ancho, ancho), y, rnd.random(), rnd.choice(self.LUCES)))
+        self._cache[clave] = (pm, luces)
+        return self._cache[clave]
+
+    def _pintar_arbol(self, p):
+        r = self._lugar_arbol()
+        if r is None:
+            return
+        t = self._t()
+        h = r.height()
+        pm, luces = self._arbol(int(r.width()), int(h))
+        p.drawPixmap(r.topLeft(), pm)
+        rl = max(1.6, 0.014 * h)
+        p.setPen(Qt.PenStyle.NoPen)
+        for x, y, fase, color in luces:
+            brillo = 0.5 + 0.5 * math.sin(2 * math.pi * (t * 0.7 + fase))
+            centro = QPointF(r.left() + x, r.top() + y)
+            if brillo > 0.5:
+                halo = QColor(color)
+                halo.setAlpha(int(90 * (brillo - 0.5) * 2))
+                p.setBrush(halo)
+                p.drawEllipse(centro, rl * 2.2, rl * 2.2)
+            p.setBrush(QColor(temas.mezcla(temas.mezcla(color, "#000000", 0.5), color, brillo)))
+            p.drawEllipse(centro, rl, rl)
+        # La estrella, que late despacio.
+        pulso = 0.5 + 0.5 * math.sin(t * 2.2)
+        centro = QPointF(r.center().x(), r.top() + 0.075 * h)
+        radio = 0.065 * h
+        halo = QRadialGradient(centro, radio * 2.3)
+        halo.setColorAt(0, QColor(255, 220, 120, int(90 + 90 * pulso)))
+        halo.setColorAt(1, QColor(255, 220, 120, 0))
+        p.setBrush(QBrush(halo))
+        p.drawEllipse(centro, radio * 2.3, radio * 2.3)
+        puntas = QPolygonF()
+        for k in range(10):
+            a = -math.pi / 2 + k * math.pi / 5
+            rr = radio if k % 2 == 0 else radio * 0.45
+            puntas.append(QPointF(centro.x() + rr * math.cos(a), centro.y() + rr * math.sin(a)))
+        p.setBrush(QColor(temas.mezcla("#F2B92B", "#FFF3C4", pulso * 0.6)))
+        p.drawPolygon(puntas)
+
+    # --- Nieve ---
+
+    def _copo_nuevo(self, arriba=False):
+        rnd = self._rnd
+        cristal = rnd.random() < 0.12
+        r = rnd.uniform(4.0, 6.0) if cristal else rnd.uniform(1.1, 3.2)
+        return {
+            "x0": rnd.uniform(0, max(1, self.width())), "y": -8 if arriba else rnd.uniform(-20, self.height()),
+            "r": r, "cristal": cristal, "v": rnd.uniform(14, 24) * (0.6 + r / 4),
+            "amp": rnd.uniform(6, 22), "frec": rnd.uniform(0.3, 0.9), "fase": rnd.uniform(0, 2 * math.pi),
+            "giro": rnd.uniform(0, 60), "alfa": rnd.randint(140, 235),
+        }
+
+    def _sembrar(self, conservar=False):
+        cantidad = max(30, min(150, self.width() * self.height() // 6000))
+        if conservar:
+            self._copos = [c for c in self._copos if c["x0"] < self.width()][:cantidad]
+        while len(self._copos) < cantidad:
+            self._copos.append(self._copo_nuevo())
+
+    @staticmethod
+    def _x_copo(c, t):
+        return c["x0"] + c["amp"] * math.sin(t * c["frec"] + c["fase"])
+
+    def _techos(self):
+        """Los montones de nieve al día con dónde está cada botón ahora."""
+        vistos = {}
+        for w in self._zonas()["techos"]:
+            r = QRectF(QRect(w.mapTo(self.parent(), QPoint(0, 0)), w.size()))
+            m = self._montones.get(w)
+            n = max(1, int(r.width() // 3))
+            if m is None or len(m["cols"]) != n:
+                m = {"cols": [0.0] * n, "max": 14.0 if r.width() > 200 else 9.0}
+            m["r"] = r
+            vistos[w] = m
+        self._montones = vistos
+        return vistos
+
+    @staticmethod
+    def _asentar(m):
+        """La nieve se desparrama: ninguna columna queda muy por encima de las de al lado."""
+        c, n = m["cols"], len(m["cols"])
+        for _ in range(3):
+            for i in range(n):
+                for j in (i - 1, i + 1):
+                    if j < 0 or j >= n:
+                        if c[i] > 3:            # por los bordes se cae
+                            c[i] -= (c[i] - 3) * 0.5
+                        continue
+                    d = c[i] - c[j]
+                    if d > 1.5:
+                        mueve = (d - 1.5) * 0.5
+                        c[i] -= mueve
+                        c[j] += mueve
+                c[i] = min(c[i], m["max"])
+
+    def _mover_copos(self, t, dt):
+        montones = self._techos()
+        for i, c in enumerate(self._copos):
+            antes = QPointF(self._x_copo(c, t - dt), c["y"])
+            c["y"] += c["v"] * dt
+            x = self._x_copo(c, t)
+            for m in montones.values():
+                r = m["r"]
+                if r.left() <= x < r.right():
+                    k = min(len(m["cols"]) - 1, int((x - r.left()) // 3))
+                    techo = r.top() - m["cols"][k]
+                    if antes.y() < techo + 1 <= c["y"] + 1:
+                        for j, parte in ((k - 1, 0.25), (k, 0.5), (k + 1, 0.25)):
+                            if 0 <= j < len(m["cols"]):
+                                m["cols"][j] += c["r"] * self.ACUMULA * parte
+                        self._asentar(m)
+                        c = self._copos[i] = self._copo_nuevo(arriba=True)
+                        break
+            if c["y"] > self.height() + 8:
+                c = self._copos[i] = self._copo_nuevo(arriba=True)
+            ahora = QPointF(self._x_copo(c, t), c["y"])
+            m = c["r"] + 2
+            x1, x2 = min(antes.x(), ahora.x()) - m, max(antes.x(), ahora.x()) + m
+            y1, y2 = min(antes.y(), ahora.y()) - m, max(antes.y(), ahora.y()) + m
+            if y2 - y1 < 60:    # si volvió arriba, son dos lugares separados
+                self.update(QRectF(x1, y1, x2 - x1, y2 - y1).toAlignedRect())
+            else:
+                self.update(QRectF(antes.x() - m, antes.y() - m, 2 * m, 2 * m).toAlignedRect())
+                self.update(QRectF(ahora.x() - m, ahora.y() - m, 2 * m, 2 * m).toAlignedRect())
+        # Los montones crecen de a poco: se repinta la franja de arriba de cada botón.
+        for m in montones.values():
+            r = m["r"]
+            self.update(QRectF(r.left() - 2, r.top() - m["max"] - 3, r.width() + 4, m["max"] + 10).toAlignedRect())
+
+    def _en_la_nieve(self, punto):
+        for m in self._montones.values():
+            r = m["r"]
+            if r.left() <= punto.x() < r.right():
+                alto = m["cols"][min(len(m["cols"]) - 1, int((punto.x() - r.left()) // 3))]
+                if alto > 1 and r.top() - alto - 4 <= punto.y() <= r.top() + 3:
+                    return True
+        return False
+
+    def sacudir(self):
+        """Sacude todos los botones a la vez y se cae toda la nieve juntada."""
+        if self._sacudida is not None:
+            return
+        self._sacudida = {"inicio": self._t(), "roto": False,
+                          "lugares": {w: w.pos() for w in self._montones}}
+        if not self._animado():
+            self._romper()
+            self._sacudida = None
+            self.update()
+
+    def _sacudir_botones(self, t):
+        s = self._sacudida
+        if s is None:
+            return
+        paso = t - s["inicio"]
+        if paso > 0.1 and not s["roto"]:
+            s["roto"] = True
+            self._romper()
+        if paso >= self.SACUDIDA:
+            self._terminar_sacudida()
+            return
+        dx = round(math.sin(paso * 55) * 4 * (1 - paso / self.SACUDIDA))
+        for w, lugar in s["lugares"].items():
+            w.move(lugar + QPoint(dx, 0))
+
+    def _terminar_sacudida(self):
+        if self._sacudida is not None:
+            for w, lugar in self._sacudida["lugares"].items():
+                w.move(lugar)
+            self._sacudida = None
+
+    def _romper(self):
+        """La nieve de los botones se hace pedazos que caen."""
+        for m in self._montones.values():
+            r = m["r"]
+            for i in range(0, len(m["cols"]), 2):
+                alto = m["cols"][i]
+                if alto > 0.6:
+                    self._trozos.append({
+                        "x": r.left() + i * 3 + 1.5, "y": r.top() - alto / 2, "r": max(1.3, alto * 0.33),
+                        "vx": self._rnd.uniform(-30, 30), "vy": self._rnd.uniform(-90, -20),
+                    })
+            self.update(QRectF(r.left() - 2, r.top() - m["max"] - 3, r.width() + 4, m["max"] + 10).toAlignedRect())
+            m["cols"] = [0.0] * len(m["cols"])
+
+    def _mover_trozos(self, dt):
+        quedan = []
+        for c in self._trozos:
+            m = c["r"] + 2
+            self.update(QRectF(c["x"] - m, c["y"] - m, 2 * m, 2 * m).toAlignedRect())
+            c["vy"] += 900 * dt
+            c["x"] += c["vx"] * dt
+            c["y"] += c["vy"] * dt
+            if c["y"] < self.height() + 10:
+                quedan.append(c)
+                self.update(QRectF(c["x"] - m, c["y"] - m, 2 * m, 2 * m).toAlignedRect())
+        self._trozos = quedan
+
+    def _pintar_nieve(self, p):
+        t = self._t()
+        oscuro = C["oscuro"]
+        # Sobre un fondo claro la nieve blanca no se ve: lleva un borde celeste.
+        borde = QPen(QColor(120, 160, 195, 160), 0.8) if not oscuro else Qt.PenStyle.NoPen
+        for c in self._copos:
+            centro = QPointF(self._x_copo(c, t), c["y"])
+            if c["cristal"]:
+                color = QColor(255, 255, 255, c["alfa"]) if oscuro else QColor(110, 155, 195, c["alfa"])
+                p.setPen(QPen(color, 1.1, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                for k in range(3):
+                    a = math.radians(c["giro"] + t * 20 + k * 60)
+                    d = QPointF(math.cos(a) * c["r"], math.sin(a) * c["r"])
+                    p.drawLine(centro - d, centro + d)
+            else:
+                p.setPen(borde)
+                p.setBrush(QColor(255, 255, 255, c["alfa"]))
+                p.drawEllipse(centro, c["r"], c["r"])
+
+    def _pintar_trozos(self, p):
+        p.setPen(QPen(QColor(120, 160, 195, 160), 0.8) if not C["oscuro"] else Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#F7FBFF"))
+        for c in self._trozos:
+            p.drawEllipse(QPointF(c["x"], c["y"]), c["r"], c["r"])
+
+    def _pintar_montones(self, p):
+        p.setPen(QPen(QColor(120, 160, 195, 180), 0.8) if not C["oscuro"] else Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#F7FBFF"))
+        for m in self._montones.values():
+            c, r = m["cols"], m["r"]
+            if sum(c) < 1:
+                continue
+            izq, arriba, ancho = r.left(), r.top(), r.width()
+            nieve = QPainterPath(QPointF(izq + 1, arriba + 3))
+            px, py = izq + 1.5, arriba - c[0]
+            nieve.lineTo(px, py)
+            for i in range(1, len(c)):
+                x, y = izq + i * 3 + 1.5, arriba - c[i]
+                nieve.quadTo(QPointF(px, py), QPointF((px + x) / 2, (py + y) / 2))
+                px, py = x, y
+            nieve.lineTo(izq + ancho - 1, arriba - c[-1] * 0.6)
+            nieve.lineTo(izq + ancho - 1, arriba + 3)
+            nieve.quadTo(QPointF(izq + ancho / 2, arriba + 6), QPointF(izq + 1, arriba + 3))
+            p.drawPath(nieve)
+
+    def paintEvent(self, event):
+        if not self._activos and not self._trozos:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Lo que va por detrás de la imagen: todo menos su rectángulo.
+        imagen = self._zonas()["imagen"]
+        p.save()
+        if imagen is not None:
+            fuera = QPainterPath()
+            fuera.addRect(QRectF(self.rect()))
+            hueco = QPainterPath()
+            hueco.addRoundedRect(imagen, 6, 6)
+            p.setClipPath(fuera.subtracted(hueco), Qt.ClipOperation.IntersectClip)
+        if "arbolito" in self._activos:
+            self._pintar_arbol(p)
+        if "nieve" in self._activos:
+            self._pintar_nieve(p)
+        self._pintar_trozos(p)
+        p.restore()
+        if "nieve" in self._activos:
+            self._pintar_montones(p)
+        if "guirnaldas" in self._activos:
+            self._pintar_guirnaldas(p)
+
+
+def _icono_adorno(p, clave, cx, cy, c):
+    """El dibujito de cada decoración en el selector, del tamaño de un círculo de tema."""
+    p.save()
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if clave == "guirnaldas":
+        rama = QPainterPath(QPointF(cx - 12, cy - 6))
+        rama.quadTo(QPointF(cx, cy + 6), QPointF(cx + 12, cy - 6))
+        p.setPen(QPen(QColor("#2E7D4F"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(rama)
+        p.setPen(Qt.PenStyle.NoPen)
+        for t, color in ((0.2, "#FF4D4D"), (0.5, "#FFC83D"), (0.8, "#4DA6FF")):
+            punto = rama.pointAtPercent(t)
+            p.setBrush(QColor(color))
+            p.drawEllipse(QRectF(punto.x() - 2.5, punto.y() + 1, 5, 7))
+    elif clave == "arbolito":
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#6D4C33"))
+        p.drawRect(QRectF(cx - 1.5, cy + 7, 3, 4))
+        p.setBrush(QColor("#3A9A5F"))
+        for arriba, abajo, mw in ((cy - 4, cy + 8, 9), (cy - 9, cy + 2, 6.5)):
+            p.drawPolygon(QPolygonF([QPointF(cx, arriba), QPointF(cx + mw, abajo), QPointF(cx - mw, abajo)]))
+        p.setBrush(QColor("#FFC83D"))
+        p.drawEllipse(QPointF(cx, cy - 10), 2.2, 2.2)
+        p.setBrush(QColor("#FF4D4D"))
+        p.drawEllipse(QPointF(cx - 3, cy + 4), 1.6, 1.6)
+        p.setBrush(QColor("#4DA6FF"))
+        p.drawEllipse(QPointF(cx + 3.5, cy), 1.6, 1.6)
+    elif clave == "nieve":
+        p.setPen(QPen(QColor(temas.mezcla("#8FD3FF", c["texto"], 0.15)), 1.6,
+                      Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for k in range(3):
+            a = math.radians(90 + k * 60)
+            d = QPointF(math.cos(a) * 10, math.sin(a) * 10)
+            p.drawLine(QPointF(cx, cy) - d, QPointF(cx, cy) + d)
+            for s in (-1, 1):
+                b = QPointF(cx, cy) + d * 0.6 * s
+                for g in (-35, 35):
+                    a2 = a + math.radians(g) + (0 if s > 0 else math.pi)
+                    p.drawLine(b, b + QPointF(math.cos(a2) * 3.5, math.sin(a2) * 3.5))
+    else:
+        # El juego de luces: tres lamparitas, una apagada.
+        p.setPen(Qt.PenStyle.NoPen)
+        for dx, color, prendida in ((-8, "#FF4D4D", True), (0, "#FFC83D", False), (8, "#4CD964", True)):
+            base = color if prendida else temas.mezcla(color, "#000000", 0.6)
+            if prendida:
+                halo = QColor(color)
+                halo.setAlpha(70)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(cx + dx, cy + 2), 5.5, 6.5)
+            p.setBrush(QColor("#2B3A2E"))
+            p.drawRect(QRectF(cx + dx - 1.8, cy - 6, 3.6, 3))
+            p.setBrush(QColor(base))
+            p.drawEllipse(QPointF(cx + dx, cy + 1.5), 2.8, 4.2)
+    p.restore()
+
+
 def _manchas(p, colores, x, y, radio, paso, aro):
     """
     Los cinco colores de un tema como círculos solapados, de izquierda a
@@ -2941,8 +3650,11 @@ class PaletaTemas(QWidget):
     tema es un renglón con sus cinco colores en círculos solapados, como
     manchas de pintura. Pasar el mouse por un tema lo muestra en la ventana;
     un clic lo elige, y si se cierra sin elegir vuelve el que estaba. Los
-    temas propios tienen además un lápiz y un tacho. El último renglón agrega
-    uno nuevo.
+    temas propios tienen además un lápiz y un tacho. El renglón de "Agregar
+    tema" arma uno nuevo. En Navidad, abajo de todo va además la decoración
+    navideña: una casilla por decoración (se suman, y la paleta queda
+    abierta para poner o sacar otra) y el juego de luces de las guirnaldas,
+    que cambia con cada clic.
 
     Se pinta con los colores que había al abrirlo: si cambiara con cada tema
     que se mira, bailaría bajo el mouse.
@@ -2956,7 +3668,7 @@ class PaletaTemas(QWidget):
     PASO = 13           # cuánto se corre cada círculo respecto del anterior
     LADO_ICONO = 26     # el lápiz y el tacho
 
-    def __init__(self, ventana, lista, actual):
+    def __init__(self, ventana, lista, actual, navidad=False, activos=(), luces="auto"):
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint
                          | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -2965,14 +3677,24 @@ class PaletaTemas(QWidget):
         self._v = ventana
         self._lista = lista             # [(tema, es propio)]
         self._actual = actual           # nombre del tema elegido
+        # Los renglones de la decoración navideña: una casilla por decoración
+        # y el juego de luces ("luces").
+        self._adornos = (list(temas.ADORNOS) + [("luces", "Luces")]) if navidad else []
+        self._activos = set(activos)    # las decoraciones puestas
+        self._luces = luces             # el juego de luces elegido
         self._c = dict(C)
-        self._fila = None               # renglón bajo el mouse; len(lista) es "Agregar"
+        # Renglones: los temas, "Agregar" (len(lista)) y las decoraciones.
+        self._filas = len(lista) + 1 + len(self._adornos)
+        self._fila = None               # renglón bajo el mouse
         self._boton = None              # "lapiz" o "tacho" bajo el mouse
         self._mostrado = actual         # el tema que se ve ahora en la ventana
         self._alto = self.TITULO + (len(lista) + 1) * self.FILA + 8
+        if self._adornos:
+            self._alto += self.TITULO + len(self._adornos) * self.FILA
         self.setFixedSize(self.ANCHO + 2 * self.SOMBRA, self._alto + 2 * self.SOMBRA)
         self._iconos = {n: icon_pixmap(n, self._c["tenue"], 16) for n in ("lapiz", "tacho")}
         self._iconos["tilde"] = icon_pixmap("tilde", self._c["link"], 16)
+        self._iconos["tilde_casilla"] = icon_pixmap("tilde", self._c["sobre_acento"], 16)
         self._iconos["mas"] = icon_pixmap("mas", self._c["link"], 14)
         # Se despliega: el panel crece hacia abajo y en cada renglón los
         # círculos se abren en abanico, uno detrás del otro.
@@ -2997,7 +3719,16 @@ class PaletaTemas(QWidget):
         return QRectF(self.SOMBRA, self.SOMBRA, self.ANCHO, self._alto)
 
     def _rect_fila(self, i):
-        return QRectF(self.SOMBRA + 6, self.SOMBRA + self.TITULO + i * self.FILA, self.ANCHO - 12, self.FILA)
+        y = self.SOMBRA + self.TITULO + i * self.FILA
+        if i > len(self._lista):
+            y += self.TITULO        # el título de la decoración navideña
+        return QRectF(self.SOMBRA + 6, y, self.ANCHO - 12, self.FILA)
+
+    def _adorno_de(self, fila):
+        """La clave de la decoración del renglón, o None si no es uno de esos."""
+        if fila is not None and fila > len(self._lista):
+            return self._adornos[fila - len(self._lista) - 1][0]
+        return None
 
     def _rect_boton(self, i, cual):
         r = self._rect_fila(i)
@@ -3006,7 +3737,7 @@ class PaletaTemas(QWidget):
 
     def _donde(self, pos):
         """(renglón, botón) en el punto `pos`."""
-        for i in range(len(self._lista) + 1):
+        for i in range(self._filas):
             if self._rect_fila(i).contains(QPointF(pos)):
                 if i < len(self._lista) and self._lista[i][1]:
                     for cual in ("lapiz", "tacho"):
@@ -3049,7 +3780,7 @@ class PaletaTemas(QWidget):
 
     def keyPressEvent(self, event):
         tecla = event.key()
-        n = len(self._lista) + 1
+        n = self._filas
         if tecla in (Qt.Key.Key_Down, Qt.Key.Key_Up):
             paso = 1 if tecla == Qt.Key.Key_Down else -1
             if self._fila is None:
@@ -3063,6 +3794,16 @@ class PaletaTemas(QWidget):
             super().keyPressEvent(event)
 
     def _activar(self, fila, boton):
+        # La decoración se pone o se saca sin cerrar: se pueden sumar varias.
+        clave = self._adorno_de(fila)
+        if clave == "luces":
+            self._luces = self._v.cambiar_luces()
+            self.update()
+            return
+        if clave is not None:
+            self._activos = set(self._v.alternar_adorno(clave))
+            self.update()
+            return
         # Primero se cierra (y vuelve el tema elegido): lo que sigue puede
         # abrir un diálogo, y no tiene que quedar el que se estaba mirando.
         self.close()
@@ -3113,14 +3854,28 @@ class PaletaTemas(QWidget):
         p.setFont(fuente)
 
         n = len(self._lista)
-        for i in range(n + 1):
+        total = self._filas
+        for i in range(total):
             r = self._rect_fila(i)
             # Cada renglón llega un poco después que el anterior.
-            escalon = min(0.05, 0.5 / (n + 1))
-            k = min(1.0, max(0.0, (self._t - escalon * i) / (1 - escalon * n)))
+            escalon = min(0.05, 0.5 / total)
+            k = min(1.0, max(0.0, (self._t - escalon * i) / (1 - escalon * (total - 1))))
             if k <= 0:
                 continue
             p.setOpacity(k)
+            if i == n + 1:
+                # El título de la decoración, con una raya que la separa de los temas.
+                p.setPen(QPen(QColor(c["borde"]), 1))
+                y = r.top() - self.TITULO + 4.5
+                p.drawLine(QPointF(panel.left() + 12, y), QPointF(panel.right() - 12, y))
+                p.setPen(QColor(c["tenue"]))
+                fuente.setPixelSize(12)
+                p.setFont(fuente)
+                p.drawText(QRectF(panel.left() + 16, r.top() - self.TITULO + 4, panel.width() - 32,
+                                  self.TITULO - 4),
+                           Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Decoración navideña")
+                fuente.setPixelSize(13)
+                p.setFont(fuente)
             if i == self._fila:
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(c["paneles_hover"]))
@@ -3140,6 +3895,38 @@ class PaletaTemas(QWidget):
                 p.setPen(QColor(c["link"]))
                 p.drawText(QRectF(cx + self.RADIO + 12, r.top(), 200, r.height()),
                            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Agregar tema")
+                continue
+
+            if i > n:
+                clave, nombre = self._adornos[i - n - 1]
+                _icono_adorno(p, clave, cx + 2 * self.PASO, cy, c)
+                # Sin lápiz ni tacho, el nombre puede llegar hasta la casilla.
+                caja = QRectF(caja_texto.left(), r.top(), r.right() - 36 - caja_texto.left(), r.height())
+                if clave == "luces":
+                    # "Luces: Corrida": el juego en color de enlace, porque se cambia con un clic.
+                    juego = dict(temas.JUEGOS_LUCES)[self._luces]
+                    apagado = "guirnaldas" not in self._activos
+                    p.setPen(QColor(c["tenue"] if apagado else c["texto"]))
+                    p.drawText(caja, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "Luces:")
+                    corrido = QRectF(caja)
+                    corrido.setLeft(caja.left() + p.fontMetrics().horizontalAdvance("Luces: "))
+                    p.setPen(QColor(c["tenue"] if apagado else c["link"]))
+                    p.drawText(corrido, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, juego)
+                    continue
+                p.setPen(QColor(c["texto"]))
+                p.drawText(caja, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                           p.fontMetrics().elidedText(nombre, Qt.TextElideMode.ElideRight, int(caja.width())))
+                # La casilla: llena con un tilde si está puesta.
+                casilla = QRectF(r.right() - 29, cy - 8, 16, 16)
+                if clave in self._activos:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(c["acento"]))
+                    p.drawRoundedRect(casilla, 4, 4)
+                    p.drawPixmap(casilla.topLeft(), self._iconos["tilde_casilla"])
+                else:
+                    p.setPen(QPen(QColor(c["tenue"]), 1.2))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRoundedRect(casilla.adjusted(0.6, 0.6, -0.6, -0.6), 4, 4)
                 continue
 
             tema, propio = self._lista[i]
@@ -3643,6 +4430,7 @@ class ScannerApp(QMainWindow):
 
         self.is_first_scan = True
         self._preview_pixmap = None
+        self._tam_imagen = QSizeF()       # la imagen en el visor, sin la sombra
 
         self.scan_dpi = cfg.get("scan_dpi")
         if self.scan_dpi not in DPI_OPCIONES:
@@ -3676,14 +4464,22 @@ class ScannerApp(QMainWindow):
         self._tema = tema["nombre"]
         temas.usar(tema["colores"])
         self._estado_pie = None
+        # Decoración navideña: lo elegido ({"temporada", "adornos", "luces"}).
+        self._navidad = cfg.get("navidad")
 
         self.setup_ui()
         self.aplicar_tema(tema["colores"])
+        # La decoración se pone y se saca sola según la fecha: se revisa al
+        # abrir y cada tanto, por si la ventana queda abierta de un día al otro.
+        self._revisar_navidad()
+        self._reloj_navidad = QTimer(self)
+        self._reloj_navidad.timeout.connect(self._revisar_navidad)
+        self._reloj_navidad.start(5 * 60 * 1000)
         
     def setup_ui(self):
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
-        main_layout = QVBoxLayout(central_widget)
+        self.main_layout = main_layout = QVBoxLayout(central_widget)
         main_layout.setContentsMargins(20, 20, 20, 20)
         main_layout.setSpacing(15)
 
@@ -3781,15 +4577,8 @@ class ScannerApp(QMainWindow):
         self.lbl_preview = QLabel("Poné el documento en la cama y presioná Enter")
         self.lbl_preview.setObjectName("previewCanvas")
         self.lbl_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Sombra de la imagen. El visor no tiene fondo propio, así que la
-        # sombra toma la forma de lo único que pinta: la imagen. Se apaga
-        # cuando hay un mensaje, para no sombrear el texto.
-        self.preview_shadow = QGraphicsDropShadowEffect(self.lbl_preview)
-        self.preview_shadow.setBlurRadius(48)
-        self.preview_shadow.setOffset(0, 12)
-        self.preview_shadow.setColor(QColor(0, 0, 0, C["sombra_alfa"]))
-        self.preview_shadow.setEnabled(False)
-        self.lbl_preview.setGraphicsEffect(self.preview_shadow)
+        # La sombra de la imagen la dibuja render_preview junto con ella; un
+        # mensaje no lleva sombra.
         # Ignored en ambos ejes: sin esto el sizeHint del label crece con el
         # pixmap que se le pone, y el tamaño de la vista previa termina
         # dependiendo de la imagen anterior y del historial de resizes.
@@ -3923,6 +4712,9 @@ class ScannerApp(QMainWindow):
         self.console.document().setMaximumBlockCount(100) # Limita el log a 100 mensajes
         main_layout.addWidget(self.console)
         self.toggle_log(False)
+
+        # La decoración navideña, encima de todo salvo de la semana y los festejos.
+        self.decoracion = Decoracion(central_widget, self._zonas_decoracion)
 
         # La semana, flotando arriba del contador mientras el mouse está encima.
         self.panel_semana = PanelSemana(central_widget)
@@ -4600,7 +5392,6 @@ class ScannerApp(QMainWindow):
     def set_preview_text(self, mensaje):
         """Mensaje en el visor, descartando la imagen que hubiera."""
         self._preview_pixmap = None
-        self.preview_shadow.setEnabled(False)
         self.lbl_info.setVisible(False)
         self.lbl_preview.setText(mensaje)
 
@@ -4650,10 +5441,24 @@ class ScannerApp(QMainWindow):
         radio = 6 * dpr
         painter.drawRoundedRect(QRectF(0, 0, scaled.width(), scaled.height()), radio, radio)
         painter.end()
-        rounded.setDevicePixelRatio(dpr)
 
-        self.lbl_preview.setPixmap(rounded)
-        self.preview_shadow.setEnabled(True)
+        # La sombra va dibujada en la misma imagen, con el margen libre
+        # alrededor. Antes era un efecto de Qt (QGraphicsDropShadowEffect),
+        # que vuelve a difuminar toda la sombra cada vez que se repinta
+        # cualquier cosa encima: unos 12 ms por vez, y con la nieve o las
+        # luces del arbolito eso pasa muchas veces por segundo.
+        # El lienzo es más grande que el margen, para que la sombra se
+        # desvanezca del todo: lo que sobra, el visor lo recorta parejo.
+        pad = int(round((margen + 40) * dpr))
+        lienzo = _sombra_difusa(scaled.width(), scaled.height(), pad, dpr, C["sombra_alfa"])
+        painter = QPainter(lienzo)
+        painter.drawPixmap(pad, pad, rounded)
+        painter.end()
+        final = QPixmap.fromImage(lienzo)
+        final.setDevicePixelRatio(dpr)
+
+        self._tam_imagen = QSizeF(scaled.width() / dpr, scaled.height() / dpr)
+        self.lbl_preview.setPixmap(final)
 
     @pyqtSlot(str, bool, object)
     def display_image(self, filepath, detectado=True, imagen=None):
@@ -4690,7 +5495,7 @@ class ScannerApp(QMainWindow):
         self.setStyleSheet(temas.hoja())
         self._poner_iconos()
         self.contador._pintar()
-        self.preview_shadow.setColor(QColor(0, 0, 0, C["sombra_alfa"]))
+        self.render_preview()       # la sombra de la imagen cambia con el fondo
         if self._estado_pie is not None:
             self._show_status(*self._estado_pie)
         # Los controles que se dibujan a mano leen la paleta al pintarse.
@@ -4709,7 +5514,8 @@ class ScannerApp(QMainWindow):
 
     def abrir_paleta(self):
         lista = [(t, False) for t in temas.TEMAS] + [(t, True) for t in self._temas_propios]
-        paleta = PaletaTemas(self, lista, self._tema)
+        paleta = PaletaTemas(self, lista, self._tema, temas.en_navidad(datetime.date.today()),
+                             self.decoracion.activos, self.decoracion.luces)
         # Abajo del botón, alineada por la derecha y sin salirse de la pantalla.
         esquina = self.btn_tema.mapToGlobal(QPoint(self.btn_tema.width(), self.btn_tema.height() + 2))
         x = esquina.x() - paleta.width() + PaletaTemas.SOMBRA
@@ -4731,6 +5537,58 @@ class ScannerApp(QMainWindow):
         ok, detalle = save_config(tema=self._tema)
         if not ok:
             self.log_to_console(f"AVISO: no se pudo guardar el tema elegido ({detalle}).")
+
+    # --- Decoración navideña (ver Decoracion y temas.ADORNOS) ---
+
+    def _zonas_decoracion(self):
+        base = self.centralWidget()
+        visor = QRectF(QRect(self.lbl_preview.mapTo(base, QPoint(0, 0)), self.lbl_preview.size()))
+        imagen = None
+        pm = self.lbl_preview.pixmap()
+        if self._preview_pixmap is not None and pm is not None and not pm.isNull():
+            tam = self._tam_imagen
+            imagen = QRectF(visor.center().x() - tam.width() / 2, visor.center().y() - tam.height() / 2,
+                            tam.width(), tam.height())
+        # Donde se junta la nieve: los botones de arriba y los de escanear.
+        techos = [w for w in (self.cb_scanner, self.btn_update, self.btn_local, self.btn_debug,
+                              self.btn_tema, self.btn_info, self.btn_scan, self.btn_manual)
+                  if w.isVisible()]
+        return {"preview": visor, "imagen": imagen, "techos": techos}
+
+    def aplicar_adornos(self, activos, luces):
+        """Pone estas decoraciones. No las guarda: eso lo hacen alternar_adorno y cambiar_luces."""
+        # Las guirnaldas cuelgan del borde de arriba: se les hace lugar.
+        arriba = Decoracion.MARGEN_ARRIBA if "guirnaldas" in activos else 20
+        self.main_layout.setContentsMargins(20, arriba, 20, 20)
+        self.decoracion.poner(activos, luces)
+
+    def _guardar_navidad(self, activos, luces):
+        hoy = datetime.date.today()
+        self._navidad = {"temporada": temas.temporada(hoy), "adornos": list(activos), "luces": luces}
+        self.aplicar_adornos(activos, luces)
+        ok, detalle = save_config(navidad=self._navidad)
+        if not ok:
+            self.log_to_console(f"AVISO: no se pudo guardar la decoración elegida ({detalle}).")
+
+    def alternar_adorno(self, clave):
+        """Pone o saca una decoración. Devuelve las que quedan puestas."""
+        activos = self.decoracion.activos
+        activos = [k for k in activos if k != clave] if clave in activos else activos + [clave]
+        self._guardar_navidad(activos, self.decoracion.luces)
+        return self.decoracion.activos
+
+    def cambiar_luces(self):
+        """Pasa al juego de luces que sigue. Devuelve el nuevo."""
+        claves = [k for k, _ in temas.JUEGOS_LUCES]
+        luces = claves[(claves.index(self.decoracion.luces) + 1) % len(claves)]
+        self._guardar_navidad(self.decoracion.activos, luces)
+        return luces
+
+    def _revisar_navidad(self):
+        activos = temas.adornos_elegidos(self._navidad, datetime.date.today())
+        luces = temas.luces_elegidas(self._navidad)
+        if activos != self.decoracion.activos or luces != self.decoracion.luces:
+            self.aplicar_adornos(activos, luces)
 
     def _nombre_libre(self, nombre, salvo=None):
         """`nombre`, o con un número al final si ya hay un tema que se llama así."""
